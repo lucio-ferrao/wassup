@@ -228,9 +228,7 @@ impl Backend for Demo {
             let _ = self.tx.send(ToUi::Presence(chat.into(), true));
         }
     }
-    fn touch_presence(&self, _pid: u32) {
-        let _ = self.tx.send(ToUi::Available(true));
-    }
+    fn touch_presence(&self, _pid: u32) {}
     fn set_focus(&self, _pid: u32, _focused: bool) {}
     fn send_file(&self, _chat: &str, _path: &str, _caption: &str) {}
     fn download_all(&self, _chat: &str) {}

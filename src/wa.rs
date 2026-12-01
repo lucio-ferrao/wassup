@@ -58,8 +58,6 @@ pub enum ToUi {
     Profile(String),
     /// A chat's state, an emoji, was just worked out and stored.
     Mood(String),
-    /// Whether this device shows as online to the others.
-    Available(bool),
     /// Older messages the phone sent for a chat that asked (how many); None when it couldn't be asked or didn't
     /// answer, to be asked again later.
     Older(String, Option<usize>),
@@ -756,7 +754,6 @@ impl Wa {
             let _ = client.presence().set_unavailable().await;
         }
         self.set_state(Conn::Open, me);
-        self.emit(ToUi::Available(available));
         self.inner.moods.start();
         // The groups' names, all at once.
         match client.groups().list_participating().await {
@@ -933,7 +930,6 @@ impl Wa {
             }
             live.available = on;
         }
-        self.emit(ToUi::Available(on));
         let Some(client) = self.client().filter(|_| self.is_open()) else { return };
         let wa = self.clone();
         tokio::spawn(async move {
@@ -1297,9 +1293,7 @@ impl Wa {
             }
             Event::Disconnected(_) => {
                 self.drop_online();
-                if std::mem::take(&mut self.inner.live.lock().unwrap().available) {
-                    self.emit(ToUi::Available(false));
-                }
+                self.inner.live.lock().unwrap().available = false;
                 if self.inner.live.lock().unwrap().state != Some(Conn::Closed) {
                     self.set_state(Conn::Closed, t("closedReconnecting", &[&"?"]));
                 }
@@ -2025,8 +2019,6 @@ impl Backend for Wa {
             }
             self.count_group(chat, true);
         }
-        let available = self.inner.live.lock().unwrap().available;
-        self.emit(ToUi::Available(available));
     }
 
     fn touch_presence(&self, pid: u32) {

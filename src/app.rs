@@ -292,7 +292,6 @@ pub struct App {
     pub typing: HashMap<String, Vec<String>>,
     pub online: HashSet<String>,
     pub group_online: HashMap<String, usize>,
-    pub available: bool,
     pub transient: Option<(String, Instant)>,
     pub notice: Option<(String, String, Instant)>,
 
@@ -479,7 +478,6 @@ impl App {
             typing: HashMap::new(),
             online: HashSet::new(),
             group_online: HashMap::new(),
-            available: false,
             transient: None,
             notice: None,
             last_active: Instant::now(),
@@ -2077,7 +2075,6 @@ impl App {
                 self.load_moods();
                 self.list_dirty = true;
             }
-            ToUi::Available(on) => self.available = on,
             ToUi::Older(chat, added) => {
                 self.older_pending.remove(&chat);
                 if added == Some(0) {
@@ -2094,10 +2091,8 @@ impl App {
     fn on_notify(&mut self, jid: &str, id: &str) {
         let Some(m) = self.store.message(jid, id) else { return };
         if Some(jid) == self.current() {
-            // In the chat in front of you, read only while you show as online (writing here lately).
-            if self.available {
-                self.mark_read_if_seen(jid);
-            }
+            // Not read on arriving, even in the chat in front of you: only opening it, coming back to the terminal or
+            // writing in it reads it, so the phone keeps its notification until then.
             if m.kind == "text"
                 && let Some(e) = emojicodes::reaction(&m.text) {
                     self.heart_for(id, &e);
