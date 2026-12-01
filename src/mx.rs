@@ -17,6 +17,7 @@ use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
 use matrix_sdk::room::MessagesOptions;
+use matrix_sdk::ruma::api::client::push::{PusherKind, get_pushers};
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
 use matrix_sdk::ruma::events::reaction::{OriginalSyncReactionEvent, ReactionEventContent};
 use matrix_sdk::ruma::events::relation::{Annotation, InReplyTo, Reply};
@@ -43,6 +44,10 @@ use crate::wa::ToUi;
 
 const DIRECT: &str = "@mx";
 const GROUP: &str = "@mxg";
+
+/// The app my phone's pusher is of, and the type of the push that tells it a room was read here.
+const PHONE_APP: &str = "MatriX";
+const READ_TYPE: &str = "org.ferrao.matrix.read";
 
 /// The nicknames I gave people, by their id, as my Matrix client keeps them in the account.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, EventContent)]
@@ -531,12 +536,65 @@ impl Mx {
         if let Some(id) = reply_to.and_then(|id| EventId::parse(id).ok()) {
             content.relates_to = Some(Relation::Reply(Reply::new(InReplyTo::new(id))));
         }
-        let tx = self.inner.tx.clone();
+        let (mx, answering) = (self.clone(), self.answering(chat));
         // What's sent comes back in the sync, and is kept then.
         tokio::spawn(async move {
-            if let Err(e) = room.send(content).await {
-                warn!("matrix send: {e}");
-                let _ = tx.send(ToUi::Error(format!("{}: {e}", s("error"))));
+            match room.send(content).await {
+                Ok(sent) => {
+                    if let Some(up_to) = answering {
+                        mx.tell_phone_read(room.room_id(), &sent.response.event_id, up_to);
+                    }
+                }
+                Err(e) => {
+                    warn!("matrix send: {e}");
+                    mx.emit(ToUi::Error(format!("{}: {e}", s("error"))));
+                }
+            }
+        });
+    }
+
+    /// When the latest message of a chat is someone else's, sending one answers it: the homeserver then counts the
+    /// room read, up to now (milliseconds), and so should my phone. None when the latest is mine.
+    fn answering(&self, chat: &str) -> Option<i64> {
+        let latest = self.inner.store.messages(chat, 1).ok()?.pop()?;
+        (!latest.from_me).then(|| chrono::Utc::now().timestamp_millis())
+    }
+
+    /// Tells my phone's MatriX that a room was read here, up to `up_to` (milliseconds), `last` the latest message
+    /// read: its notifications of the messages until then go. The homeserver doesn't tell the phone (the pushes it
+    /// sends with only the unread count don't get through the push gateway), so this goes to the gateway of the
+    /// phone's pusher directly, as a push of the room with a type MatriX takes apart from the messages'.
+    fn tell_phone_read(&self, room: &RoomId, last: &EventId, up_to: i64) {
+        let (client, room, last) = (self.inner.client.clone(), room.to_owned(), last.to_owned());
+        tokio::spawn(async move {
+            let pushers = match client.send(get_pushers::v3::Request::new()).await {
+                Ok(got) => got.pushers,
+                Err(e) => return warn!("matrix pushers: {e}"),
+            };
+            for pusher in pushers.into_iter().filter(|p| p.app_display_name == PHONE_APP) {
+                let PusherKind::Http(http) = pusher.kind else { continue };
+                // The pusher's data as the gateway takes it from a homeserver: without its url.
+                let mut data = serde_json::to_value(&http).unwrap_or_default();
+                if let Some(data) = data.as_object_mut() {
+                    data.remove("url");
+                }
+                let body = serde_json::json!({ "notification": {
+                    "event_id": last,
+                    "room_id": room,
+                    "type": READ_TYPE,
+                    "content": { "read_up_to": up_to.to_string() },
+                    "devices": [{ "app_id": pusher.ids.app_id, "pushkey": pusher.ids.pushkey, "data": data }],
+                }});
+                let url = http.url;
+                let sent = tokio::task::spawn_blocking(move || {
+                    ureq::post(&url).header("Content-Type", "application/json").send(body.to_string()).map(|_| ())
+                })
+                .await;
+                match sent {
+                    Ok(Ok(())) => info!("matrix read {room} told to the phone"),
+                    Ok(Err(e)) => warn!("matrix read push: {e}"),
+                    Err(e) => warn!("matrix read push: {e}"),
+                }
             }
         });
     }
@@ -609,6 +667,7 @@ impl Mx {
     pub fn send_file(&self, chat: &str, path: &str, caption: &str) {
         let Some(room) = self.room(chat) else { return self.refuse("mxNoRoom") };
         let (mx, chat, path, caption) = (self.clone(), chat.to_string(), PathBuf::from(path), caption.to_string());
+        let answering = self.answering(&chat);
         tokio::spawn(async move {
             let r: Result<()> = async {
                 let data = tokio::fs::read(&path).await?;
@@ -617,6 +676,9 @@ impl Mx {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
                 let caption = (!caption.is_empty()).then(|| TextMessageEventContent::plain(caption));
                 let sent = room.send_attachment(name, &mime, data, AttachmentConfig::new().caption(caption)).await?;
+                if let Some(up_to) = answering {
+                    mx.tell_phone_read(room.room_id(), &sent.event_id, up_to);
+                }
                 // The file sent is the attachment kept: no need to download it back.
                 let id = sent.event_id.to_string();
                 let dir = crate::wa::media_dir(&mx.inner.media, &chat);
@@ -670,10 +732,12 @@ impl Mx {
         });
     }
 
-    /// What the store marked read: the room is told up to its latest.
+    /// What the store marked read: the room is told up to its latest, and so is my phone, to the end of its second
+    /// (the store keeps seconds).
     pub fn mark_read(&self, chat: &str, rows: &[Msg]) {
         let (Some(room), Some(last)) = (self.room(chat), rows.iter().max_by_key(|m| m.ts)) else { return };
         let Ok(id) = EventId::parse(&last.id) else { return };
+        self.tell_phone_read(room.room_id(), &id, last.ts * 1000 + 999);
         tokio::spawn(async move {
             if let Err(e) = room.send_single_receipt(ReceiptType::Read, ReceiptThread::Unthreaded, id).await {
                 warn!("matrix receipt: {e}");
