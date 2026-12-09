@@ -424,12 +424,14 @@ fn band_off(app: &App) -> u16 {
     if photo_beside(app) { BAND_PHOTO_ROWS * 2 + 1 } else { 0 }
 }
 
-/// The chat's photo left of the band, where draw_band left room for it; a click opens it large.
+/// The chat's photo left of the band, where draw_band left room for it; a click opens it large. Not with the list open
+/// or the chat searched: their band starts at the left, and the place kept from the chat's last frame would put the
+/// photo over it.
 fn draw_band_photo(f: &mut Frame, app: &mut App) {
-    let (Some(r), Some(jid)) = (app.head_photo, app.current().map(String::from)) else { return };
-    if !crate::chat::photo_by_band(app, &jid) {
+    if !photo_beside(app) {
         return;
     }
+    let (Some(r), Some(jid)) = (app.head_photo, app.current().map(String::from)) else { return };
     for k in 0..r.height {
         app.hits.push((r.x, r.y + k, r.width, Hit::HeadPhoto));
     }
